@@ -1,0 +1,31 @@
+name: Release
+
+# Pushing a tag such as v3.3 builds Glide and saves it as a draft release.
+# Test the draft's Glide.zip, then publish it. Leave "pre-release" off:
+# the website's download link only follows full releases.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: ./build.command
+      - name: Check version matches tag
+        run: test "v$(plutil -extract CFBundleShortVersionString raw Glide.app/Contents/Info.plist)" = "$GITHUB_REF_NAME"
+      - name: Package
+        run: |
+          ditto -c -k --norsrc --keepParent Glide.app Glide.zip
+          mkdir check && ditto -x -k Glide.zip check
+          codesign --verify --strict --all-architectures check/Glide.app
+          shasum -a 256 Glide.zip
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" Glide.zip --draft --title "Glide ${GITHUB_REF_NAME#v}" --notes "First public release. Requires macOS 13 or later. See the README for install steps."
