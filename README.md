@@ -17,7 +17,9 @@ Glide is free and open source, made by [Primexa Labs](https://www.primexa.tech/l
 
 ## Install
 
-Open `Glide.zip` and move **Glide** to your Applications folder. Your Mac will block it the first time, because Glide isn't registered with Apple. You only need to allow it once.
+Open `Glide.zip` and move **Glide** to your Applications folder. Your Mac will block it the first time.
+
+**Why?** Apple charges developers a yearly fee to register. We made Glide free for the community, so we skipped the fee and put all the code online for anyone to check. You only need to allow it once.
 
 ![Click Done on the warning, go to Privacy & Security in System Settings, then click Open Anyway](docs/first-open.png)
 
