@@ -17,12 +17,15 @@ Glide is free and open source, made by [Primexa Labs](https://www.primexa.tech/l
 
 ## Install
 
-1. Open `Glide.zip` and move **Glide** to your Applications folder.
-2. Open Glide. Your Mac will say it can't verify the app. Close that message.
-3. Go to **System Settings > Privacy & Security**, scroll down and click **Open Anyway**.
-4. Confirm with your password.
+Open `Glide.zip` and move **Glide** to your Applications folder. Your Mac will block it the first time, because Glide isn't registered with Apple. You only need to allow it once.
 
-You only do this once per download. The message appears because Glide isn't registered with Apple's paid developer program, so Apple hasn't checked it. If you'd rather not approve it, you can read the code here and build it yourself.
+![Click Done on the warning, go to Privacy & Security in System Settings, then click Open Anyway](docs/first-open.png)
+
+1. **Open Glide and click Done.** Don't click Move to Bin, because that deletes it.
+2. **Go to Privacy & Security.** Open System Settings and find it in the list on the left.
+3. **Click Open Anyway.** Scroll down to find it, then enter your Mac password. Glide will open.
+
+If you'd rather not approve it, you can read the code here and build it yourself.
 
 ## Permissions and privacy
 
