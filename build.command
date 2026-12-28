@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Glide 3.3. Run from the unpacked source folder with Xcode Command Line Tools.
+# Glide 3.6. Run from the unpacked source folder with Xcode Command Line Tools.
 set -eu
 cd "${0:A:h}"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/GlideBuild.XXXXXXXX")
@@ -15,10 +15,11 @@ cat > "$out/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>Glide</string>
 <key>CFBundleName</key><string>Glide</string>
 <key>CFBundleIdentifier</key><string>tech.primexa.glide</string>
-<key>CFBundleVersion</key><string>8</string>
-<key>CFBundleShortVersionString</key><string>3.3</string>
+<key>CFBundleVersion</key><string>11</string>
+<key>CFBundleShortVersionString</key><string>3.6</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>NSAppleEventsUsageDescription</key><string>Glide needs permission to move the playback position in your music player when you slide across the top centre.</string>
 <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
@@ -43,4 +44,4 @@ if ! cp -RX "$app" ./Glide.app; then
   exit 1
 fi
 codesign --verify --all-architectures Glide.app
-echo "Built Glide 3.3 in $PWD/Glide.app"
+echo "Built Glide 3.6 in $PWD/Glide.app"

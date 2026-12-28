@@ -26,7 +26,7 @@ static NSPanel *hud;
 @implementation Meter
 -(void)drawRect:(NSRect)dirty {
  int value=self.percent;
- NSString *name=self.control==1?@"Brightness":@"Volume";
+ NSString *name=self.control==1?@"Brightness":self.control==2?@"Volume":@"Position";
  NSString *text=value<0?[name stringByAppendingString:@" unavailable"]:
    [NSString stringWithFormat:@"%@     %d%%",name,value];
  NSDictionary *style=@{NSFontAttributeName:[NSFont monospacedDigitSystemFontOfSize:14 weight:NSFontWeightMedium],
@@ -93,22 +93,186 @@ static void render(void){
   [hud orderFrontRegardless];
  }
 }
-static void reset(void){[releaseTimer invalidate];releaseTimer=nil;owner=NULL;side=0;[hud orderOut:nil];}
+static BOOL pendingTap;
+static CGPoint origin;
+static double began;
+static void track(int control){
+ int command=control==1?5:control==2?4:2;
+#ifdef TEST
+ extern int lastCommand,commands;
+ lastCommand=command;commands++;
+#else
+ static bool (*sendCommand)(int,CFDictionaryRef);
+ static dispatch_once_t once;
+ dispatch_once(&once,^{
+  void *lib=dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote",RTLD_LAZY);
+  if(lib)sendCommand=dlsym(lib,"MRMediaRemoteSendCommand");
+ });
+ if(sendCommand&&sendCommand(command,NULL))return;
+ if(!AXIsProcessTrusted())return;
+ int key=control==1?18:control==2?17:16;
+ for(int i=0;i<2;i++){
+  int state=i?0xb00:0xa00;
+  NSEvent *event=[NSEvent otherEventWithType:NSEventTypeSystemDefined location:NSZeroPoint modifierFlags:state timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:0 context:nil subtype:8 data1:(key<<16)|state data2:-1];
+  if(event.CGEvent)CGEventPost(kCGSessionEventTap,event.CGEvent);
+ }
+#endif
+}
+// Send only to running players, without launching a stopped app.
+typedef NSAppleEventDescriptor AE;
+static AE *property(OSType code,AE *parent){
+ AE *ref=[AE recordDescriptor];
+ [ref setDescriptor:[AE descriptorWithTypeCode:'prop'] forKeyword:'want'];
+ [ref setDescriptor:[AE descriptorWithEnumCode:'prop'] forKeyword:'form'];
+ [ref setDescriptor:[AE descriptorWithTypeCode:code] forKeyword:'seld'];
+ [ref setDescriptor:parent?:[AE nullDescriptor] forKeyword:'from'];
+ return [ref coerceToDescriptorType:'obj '];
+}
+static AE *playerEvent(AE *player,AE *ref,AE *value){
+ if(!ref)return nil;
+ AE *event=[AE appleEventWithEventClass:'core' eventID:value?'setd':'getd' targetDescriptor:player returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
+ [event setParamDescriptor:ref forKeyword:'----'];
+ if(value)[event setParamDescriptor:value forKeyword:'data'];
+ AE *reply=[event sendEventWithOptions:NSAppleEventSendWaitForReply timeout:2 error:NULL];
+ if(!reply||[reply paramDescriptorForKeyword:'errn'].int32Value)return nil;
+ return value?reply:[reply paramDescriptorForKeyword:'----'];
+}
+static double targetTime(double length,double fraction){
+ return fmin(fmax(0,length-.25),length*fraction);
+}
+static BOOL scrubbing;
+static double basePosition,offset;
+static unsigned stroke;
+static dispatch_queue_t mediaQueue;
+// Read and commit are paired in FIFO order on mediaQueue.
+static AE *activePlayer;
+static double activeBase,activeLength;
+static BOOL activeSpotify;
+static double relativeOffset(double dx){
+ // Subtract the movement threshold so crossing it never jumps the slider.
+ return copysign(fmax(0,fabs(dx)-.025)/.40,dx);
+}
+static double positionAfterDrag(double base,double delta){
+ return fmax(0,fmin(1,base+delta));
+}
+static void preview(void){
+ if(!scrubbing||basePosition<0)return;
+ level=positionAfterDrag(basePosition,offset);
+ render();
+}
+static void readPosition(void){
+ basePosition=-1;
+#ifdef TEST
+ extern double simulatedPosition;
+ basePosition=simulatedPosition;
+#else
+ unsigned token=stroke;
+ if(!mediaQueue)mediaQueue=dispatch_queue_create("tech.primexa.glide.media",DISPATCH_QUEUE_SERIAL);
+ dispatch_async(mediaQueue,^{
+  AE *chosen=nil;BOOL spotify=NO;
+  for(NSString *bid in @[@"com.spotify.client",@"com.apple.Music"]){
+   NSRunningApplication *app=[NSRunningApplication runningApplicationsWithBundleIdentifier:bid].firstObject;
+   if(!app||app.terminated)continue;
+   AE *player=[AE descriptorWithProcessIdentifier:app.processIdentifier];
+   OSType state=playerEvent(player,property('pPlS',nil),nil).enumCodeValue;
+   if(state=='kPSP'||(state=='kPSp'&&!chosen)){
+    chosen=player;spotify=[bid isEqualToString:@"com.spotify.client"];
+    if(state=='kPSP')break;
+   }
+  }
+  double base=-1;
+  if(chosen){
+   AE *current=property('pTrk',nil);
+   double length=current?playerEvent(chosen,property('pDur',current),nil).doubleValue:0;
+   if(spotify)length/=1000.;
+   activeLength=length;
+   AE *position=playerEvent(chosen,property('pPos',nil),nil);
+   double seconds=position.doubleValue;
+   if(position&&isfinite(seconds)&&isfinite(length)&&length>0&&seconds>=0&&seconds<=length)
+    base=seconds/length;
+  }
+  // Queue confined. A short drag may finish before the read replies.
+  activePlayer=chosen;activeBase=base;activeSpotify=spotify;
+  dispatch_async(dispatch_get_main_queue(),^{
+   if(token!=stroke||!scrubbing)return;
+   basePosition=base;
+   if(base<0){level=-1;render();}else preview();
+  });
+ });
+#endif
+}
+static void seek(double delta){
+ if(fabs(delta)<.00001)return;
+#ifdef TEST
+ extern double sought;
+ if(basePosition>=0)sought=positionAfterDrag(basePosition,delta);
+#else
+ double start=NSProcessInfo.processInfo.systemUptime;
+ dispatch_async(mediaQueue,^{
+  BOOL ok=NO;
+  if(activePlayer&&activeBase>=0&&NSProcessInfo.processInfo.systemUptime-start<2){
+   double fraction=positionAfterDrag(activeBase,delta);
+   if(fraction==activeBase)return;
+   AE *current=property('pTrk',nil);
+   double length=current?playerEvent(activePlayer,property('pDur',current),nil).doubleValue:0;
+   if(activeSpotify)length/=1000.;
+   if(length==activeLength&&isfinite(length)&&length>0)
+    ok=playerEvent(activePlayer,property('pPos',nil),[AE descriptorWithDouble:targetTime(length,fraction)])!=nil;
+  }
+  if(!ok)dispatch_async(dispatch_get_main_queue(),^{
+   if(owner)return;
+   side=3;level=-1;render();side=0;
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),dispatch_get_main_queue(),^{if(!owner)[hud orderOut:nil];});
+  });
+ });
+#endif
+}
+static void reset(void){stroke++;scrubbing=NO;pendingTap=NO;[releaseTimer invalidate];releaseTimer=nil;owner=NULL;side=0;[hud orderOut:nil];}
 static void stop(void){epoch++;reset();}
 static int edge(float x){return x<=.125?1:x>=.875?2:0;}
 static float adjusted(int control,float value,float delta){
  return fminf(1,fmaxf(control==1?.02f:0,value+delta*1.35f));
 }
-// Lock each stroke to its starting device and edge. Ignore center starts.
+// Lock each stroke to its starting device and edge. Only the top centre strip accepts horizontal scrubbing.
 static void route(void *dev,int count,CGPoint p){
  if(owner&&owner!=dev)return;
- if(!count){if(owner)reset();return;}
- if(count>1){owner=dev;side=0;[hud orderOut:nil];return;}
+ if(!count){
+  if(owner){
+   int action=pendingTap&&NSProcessInfo.processInfo.systemUptime-began<=.32?side:0;
+   if(scrubbing)seek(offset);
+   reset();
+   if(action)track(action);
+  }
+  return;
+ }
+ if(count>1){scrubbing=NO;pendingTap=NO;owner=dev;side=0;[hud orderOut:nil];return;}
  if(!owner){
   owner=dev;side=edge(p.x);previous=p.y;
+  if(p.y>=.855&&p.x>=.30&&p.x<=.70)side=3;
   if(!side)return;
+  if(p.y>=.855){
+   origin=p;began=NSProcessInfo.processInfo.systemUptime;
+   pendingTap=YES;return;
+  }
   if(!readLevel())level=-1;
   render();return;
+ }
+ if(side==3){
+  if(!scrubbing){
+   double dx=fabs(p.x-origin.x),dy=fabs(p.y-origin.y);
+   if(fmax(dx,dy)<.025)return;
+   pendingTap=NO;
+   if(dx<=dy||p.y<.855){side=0;return;}
+   scrubbing=YES;readPosition();
+  }
+  offset=relativeOffset(p.x-origin.x);
+  preview();return;
+ }
+ if(pendingTap){
+  if(hypot(p.x-origin.x,p.y-origin.y)<.025)return;
+  pendingTap=NO;
+  if(!readLevel())level=-1;
+  render();
  }
  if(!side||level<0)return;
  float delta=p.y-previous;
@@ -120,31 +284,31 @@ static void route(void *dev,int count,CGPoint p){
  render();
 }
 // Read only the current modifier state, without monitoring key events.
-static BOOL rightCommand(void){
+static BOOL leftCommand(void){
 #ifdef TEST
  extern BOOL testHeld;
  return testHeld;
 #else
  CGEventFlags flags=CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState);
- return (flags & NX_DEVICERCMDKEYMASK) ||
-        ((flags & kCGEventFlagMaskCommand) && CGEventSourceKeyState(kCGEventSourceStateHIDSystemState,54));
+ return (flags & NX_DEVICELCMDKEYMASK) ||
+        ((flags & kCGEventFlagMaskCommand) && CGEventSourceKeyState(kCGEventSourceStateHIDSystemState,55));
 #endif
 }
 static void handleFrame(void *dev,int count,CGPoint p,int token){
  if(token!=epoch)return;
- if(!rightCommand()){if(owner)stop();return;}
+ if(!leftCommand()){if(owner)stop();return;}
  route(dev,count,p);
  if(owner&&!releaseTimer){
   // A resting finger may stop sending frames before Command is released.
   releaseTimer=[NSTimer timerWithTimeInterval:.025 repeats:YES block:^(NSTimer *timer){
-   if(!rightCommand())stop();
+   if(!leftCommand())stop();
   }];
   [NSRunLoop.mainRunLoop addTimer:releaseTimer forMode:NSRunLoopCommonModes];
  }
 }
 static int frame(void *dev,Contact *c,int n,double time,int number){
  int token=epoch;
- if(!rightCommand())return 0;
+ if(!leftCommand())return 0;
  int count=0;CGPoint p=CGPointZero;
  for(int i=0;i<n;i++)if(c[i].state==4){count++;p=CGPointMake(c[i].x,c[i].y);}
  if(!isfinite(p.x)||!isfinite(p.y))return 0;
@@ -157,7 +321,7 @@ static CGEventRef filter(CGEventTapProxy proxy,CGEventType type,CGEventRef event
   if(tap)CGEventTapEnable(tap,true);
   return event;
  }
- return side&&rightCommand()?NULL:event;
+ return side&&leftCommand()?NULL:event;
 }
 static void connectPad(void){
  static void *lib,*ds;
@@ -198,7 +362,7 @@ static void check(void){
   }
  }
  NSString *count=[NSString stringWithFormat:@"%lu trackpad%@",(unsigned long)pads.count,pads.count==1?@"":@"s"];
- summary.stringValue=[NSString stringWithFormat:@"Glide 3.3   ·   %@   ·   %@",count,pads.count?@"Ready":@"Disconnected"];
+ summary.stringValue=[NSString stringWithFormat:@"Glide 3.6   ·   %@   ·   %@",count,pads.count?@"Ready":@"Disconnected"];
  SMAppServiceStatus state=SMAppService.mainAppService.status;
  login.state=state==SMAppServiceStatusEnabled?NSControlStateValueOn:NSControlStateValueOff;
  login.title=state==SMAppServiceStatusRequiresApproval?@"Allow Glide in Login Items…":@"Open at login";
@@ -257,12 +421,12 @@ static void observe(void){
  hud.animationBehavior=NSWindowAnimationBehaviorNone;
  meter=[[Meter alloc]initWithFrame:NSMakeRect(0,0,228,66)];
  hud.contentView=meter;
- setup=[[NSWindow alloc]initWithContentRect:NSMakeRect(0,0,420,266) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+ setup=[[NSWindow alloc]initWithContentRect:NSMakeRect(0,0,420,360) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
  setup.title=@"Glide";setup.releasedWhenClosed=NO;[setup center];
- summary=[NSTextField labelWithString:@""];summary.frame=NSMakeRect(22,219,380,24);
+ summary=[NSTextField labelWithString:@""];summary.frame=NSMakeRect(22,313,380,24);
  summary.font=[NSFont systemFontOfSize:14 weight:NSFontWeightSemibold];[setup.contentView addSubview:summary];
- NSTextField *help=[NSTextField wrappingLabelWithString:@"Hold right ⌘ and slide one finger up or down.\n\nLeft edge          Brightness\nRight edge       Volume"];
- help.frame=NSMakeRect(22,125,380,82);help.font=[NSFont systemFontOfSize:15];[setup.contentView addSubview:help];
+ NSTextField *help=[NSTextField wrappingLabelWithString:@"Hold left ⌘ and use one finger.\n\nSlide left edge         Brightness\nSlide right edge      Volume\nTap top left               Previous track\nTap top right             Next track\nTap top centre         Play / pause\nSlide top centre      Seek in Spotify or Music"];
+ help.frame=NSMakeRect(22,125,380,176);help.font=[NSFont systemFontOfSize:15];[setup.contentView addSubview:help];
  note=[NSTextField labelWithString:@""];note.frame=NSMakeRect(22,63,380,22);note.textColor=NSColor.secondaryLabelColor;[setup.contentView addSubview:note];
  permissionButton=[NSButton buttonWithTitle:@"Cursor lock (optional)…" target:self action:@selector(allow)];
  permissionButton.frame=NSMakeRect(15,20,190,32);[setup.contentView addSubview:permissionButton];
