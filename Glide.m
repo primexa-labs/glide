@@ -18,6 +18,7 @@ static atomic_int epoch;
 #import <ServiceManagement/ServiceManagement.h>
 static NSButton *login;
 static NSPanel *hud;
+#import "Mixer.h"
 // Draw both elements from one snapshot. No animated progress indicator.
 @interface Meter : NSView
 @property int percent;
@@ -26,14 +27,22 @@ static NSPanel *hud;
 @implementation Meter
 -(void)drawRect:(NSRect)dirty {
  int value=self.percent;
- NSString *name=self.control==1?@"Brightness":self.control==2?@"Volume":@"Position";
- NSString *text=value<0?[name stringByAppendingString:@" unavailable"]:
+ NSString *name=self.control==1?@"Brightness":self.control==2?(selected.title?:@"Volume"):@"Position";
+ NSString *text=value==-3?@"Chrome player unavailable":value==-2?name:value<0?[name stringByAppendingString:@" unavailable"]:
    [NSString stringWithFormat:@"%@     %d%%",name,value];
  NSDictionary *style=@{NSFontAttributeName:[NSFont monospacedDigitSystemFontOfSize:14 weight:NSFontWeightMedium],
                        NSForegroundColorAttributeName:NSColor.whiteColor};
  NSSize size=[text sizeWithAttributes:style];
- [[NSColor colorWithWhite:.08 alpha:.93] setFill];
+ [[NSColor colorWithWhite:.08 alpha:self.control==2?.74:.93] setFill];
  [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:19 yRadius:19] fill];
+ if(self.control==2){
+  drawSources();
+  while(size.width>206&&name.length>2){
+   name=[name substringToIndex:[name rangeOfComposedCharacterSequenceAtIndex:name.length-1].location];
+   text=[NSString stringWithFormat:@"%@…  %@",name,value<0?@"unavailable":[NSString stringWithFormat:@"%d%%",value]];
+   size=[text sizeWithAttributes:style];
+  }
+ }
  [text drawAtPoint:NSMakePoint(round((228-size.width)/2),value<0?24:33) withAttributes:style];
  if(value<0)return;
  NSRect track=NSMakeRect(21,15,186,6);
@@ -62,6 +71,7 @@ static const AudioObjectPropertyAddress volume={
  kAudioHardwareServiceDeviceProperty_VirtualMainVolume,kAudioDevicePropertyScopeOutput,0
 };
 static BOOL readLevel(void){
+ if(side==2&&selected!=mac){level=selected.fraction;return [sources containsObject:selected];}
  UInt32 size=sizeof(float);
  if(side==1){
   uint32_t ids[16],n=0;
@@ -77,11 +87,17 @@ static BOOL readLevel(void){
  return output&&!AudioObjectGetPropertyData(output,&volume,0,NULL,&size,&level);
 }
 static BOOL writeLevel(float v){
+ if(side==2&&selected!=mac)return [selected apply:v];
  if(side==1)return !setLight(screen,v);
  return !AudioObjectSetPropertyData(output,&volume,0,NULL,sizeof(v),&v);
 }
 static void render(void){
- int percent=level<0||!isfinite(level)?-1:(int)lroundf(fminf(level,1)*100);
+ int height=side==2?100:66;
+ if(hud.frame.size.height!=height){
+  [hud setContentSize:NSMakeSize(228,height)];
+  [meter setFrameSize:NSMakeSize(228,height)];
+ }
+ int percent=level==-3?-3:level==-2?-2:level<0||!isfinite(level)?-1:(int)lroundf(fminf(level,1)*100);
  if(meter.control!=side||meter.percent!=percent){
   meter.control=side;
   meter.percent=percent;
@@ -93,10 +109,48 @@ static void render(void){
   [hud orderFrontRegardless];
  }
 }
+static double began;static BOOL edgePress;
+static BOOL leftCommand(void);
+static NSTimer *selectorTimer;
+static void cancelSelector(void){
+ hudGeneration++;
+ [selectorTimer invalidate];selectorTimer=nil;
+ hud.alphaValue=1;
+}
+static void keepSelector(void){
+ cancelSelector();
+ unsigned token=hudGeneration;
+ __block double released=0;
+ selectorTimer=[NSTimer timerWithTimeInterval:.03 repeats:YES block:^(NSTimer *timer){
+  if(token!=hudGeneration){[timer invalidate];return;}
+  if(leftCommand()){released=0;hud.alphaValue=1;return;}
+  double now=NSProcessInfo.processInfo.systemUptime;
+  if(!released)released=now;
+  double fade=(now-released-.8)/.15;
+  if(fade>=1){[hud orderOut:nil];cancelSelector();}
+  else if(fade>0)hud.alphaValue=1-fade;
+ }];
+ [NSRunLoop.mainRunLoop addTimer:selectorTimer forMode:NSRunLoopCommonModes];
+}
+static void showSource(BOOL home){
+ scanSources();
+ NSUInteger i=[sources indexOfObjectIdenticalTo:selected];
+ selected=(home||i==NSNotFound)?mac:sources[(i+1)%sources.count];
+ side=2;
+ if(selected.nativePlayer)level=-2;else if(!readLevel())level=-1;
+ meter.needsDisplay=YES;render();side=0;
+ keepSelector();
+}
+static void checkHold(void){
+ if(edgePress&&NSProcessInfo.processInfo.systemUptime-began>=.55){
+  edgePress=NO;showSource(YES);side=2;level=-1;
+ }
+}
 static BOOL pendingTap;
 static CGPoint origin;
-static double began;
+static void toggleSelected(Channel *channel);
 static void track(int control){
+ if(control==3&&selected!=mac){toggleSelected(selected);return;}
  int command=control==1?5:control==2?4:2;
 #ifdef TEST
  extern int lastCommand,commands;
@@ -137,6 +191,8 @@ static AE *playerEvent(AE *player,AE *ref,AE *value){
  if(!reply||[reply paramDescriptorForKeyword:'errn'].int32Value)return nil;
  return value?reply:[reply paramDescriptorForKeyword:'----'];
 }
+#import "Native.h"
+#import "Playback.h"
 static double targetTime(double length,double fraction){
  return fmin(fmax(0,length-.25),length*fraction);
 }
@@ -220,14 +276,15 @@ static void seek(double delta){
     ok=playerEvent(activePlayer,property('pPos',nil),[AE descriptorWithDouble:targetTime(length,fraction)])!=nil;
   }
   if(!ok)dispatch_async(dispatch_get_main_queue(),^{
-   if(owner)return;
+   if(owner||hud.visible)return;
+   unsigned token=hudGeneration;
    side=3;level=-1;render();side=0;
-   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),dispatch_get_main_queue(),^{if(!owner)[hud orderOut:nil];});
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),dispatch_get_main_queue(),^{if(token==hudGeneration&&!owner)[hud orderOut:nil];});
   });
  });
 #endif
 }
-static void reset(void){stroke++;scrubbing=NO;pendingTap=NO;[releaseTimer invalidate];releaseTimer=nil;owner=NULL;side=0;[hud orderOut:nil];}
+static void reset(void){BOOL keep=side==2&&hud.visible&&meter.control==2;drag=nil;edgePress=NO;stroke++;scrubbing=NO;pendingTap=NO;[releaseTimer invalidate];releaseTimer=nil;owner=NULL;side=0;if(keep)keepSelector();else [hud orderOut:nil];}
 static void stop(void){epoch++;reset();}
 static int edge(float x){return x<=.125?1:x>=.875?2:0;}
 static float adjusted(int control,float value,float delta){
@@ -238,18 +295,30 @@ static void route(void *dev,int count,CGPoint p){
  if(owner&&owner!=dev)return;
  if(!count){
   if(owner){
-   int action=pendingTap&&NSProcessInfo.processInfo.systemUptime-began<=.32?side:0;
+   if(edgePress){
+    double age=NSProcessInfo.processInfo.systemUptime-began;
+    reset();
+    showSource(age>=.55);
+    return;
+   }
+   double tapLimit=side==3?.48:.32;
+   int action=pendingTap&&NSProcessInfo.processInfo.systemUptime-began<=tapLimit?side:0;
    if(scrubbing)seek(offset);
    reset();
    if(action)track(action);
   }
   return;
  }
- if(count>1){scrubbing=NO;pendingTap=NO;owner=dev;side=0;[hud orderOut:nil];return;}
+ if(count>1){drag.cancel=YES;drag=nil;edgePress=NO;scrubbing=NO;pendingTap=NO;owner=dev;side=0;[hud orderOut:nil];return;}
  if(!owner){
-  owner=dev;side=edge(p.x);previous=p.y;
+  cancelSelector();owner=dev;side=edge(p.x);previous=p.y;
+  if(side!=2||p.y>=.855||meter.control!=2)[hud orderOut:nil];
   if(p.y>=.855&&p.x>=.30&&p.x<=.70)side=3;
   if(!side)return;
+  if(side==2&&p.y<.855){
+   edgePress=YES;origin=p;began=NSProcessInfo.processInfo.systemUptime;
+   return;
+  }
   if(p.y>=.855){
    origin=p;began=NSProcessInfo.processInfo.systemUptime;
    pendingTap=YES;return;
@@ -268,11 +337,21 @@ static void route(void *dev,int count,CGPoint p){
   offset=relativeOffset(p.x-origin.x);
   preview();return;
  }
+ if(edgePress){
+  if(hypot(p.x-origin.x,p.y-origin.y)<.018)return;
+  edgePress=NO;
+  if(fabs(p.x-origin.x)>fabs(p.y-origin.y)){side=0;return;}
+  startVolume();
+ }
  if(pendingTap){
   if(hypot(p.x-origin.x,p.y-origin.y)<.025)return;
   pendingTap=NO;
-  if(!readLevel())level=-1;
-  render();
+  if(side==2)startVolume();
+  else {if(!readLevel())level=-1;render();}
+ }
+ if(drag){
+  drag.delta=(p.y-origin.y)*1.35f;
+  pump(drag);return;
  }
  if(!side||level<0)return;
  float delta=p.y-previous;
@@ -301,7 +380,7 @@ static void handleFrame(void *dev,int count,CGPoint p,int token){
  if(owner&&!releaseTimer){
   // A resting finger may stop sending frames before Command is released.
   releaseTimer=[NSTimer timerWithTimeInterval:.025 repeats:YES block:^(NSTimer *timer){
-   if(!leftCommand())stop();
+   if(!leftCommand())stop();else checkHold();
   }];
   [NSRunLoop.mainRunLoop addTimer:releaseTimer forMode:NSRunLoopCommonModes];
  }
@@ -362,12 +441,12 @@ static void check(void){
   }
  }
  NSString *count=[NSString stringWithFormat:@"%lu trackpad%@",(unsigned long)pads.count,pads.count==1?@"":@"s"];
- summary.stringValue=[NSString stringWithFormat:@"Glide 3.6   ·   %@   ·   %@",count,pads.count?@"Ready":@"Disconnected"];
+ summary.stringValue=[NSString stringWithFormat:@"Glide 3.7   ·   %@   ·   %@",count,pads.count?@"Ready":@"Disconnected"];
  SMAppServiceStatus state=SMAppService.mainAppService.status;
  login.state=state==SMAppServiceStatusEnabled?NSControlStateValueOn:NSControlStateValueOff;
  login.title=state==SMAppServiceStatusRequiresApproval?@"Allow Glide in Login Items…":@"Open at login";
  permissionButton.hidden=tap!=NULL;
- note.stringValue=tap?@"Cursor lock is on.":@"Only cursor lock needs Accessibility access.";
+ note.stringValue=tap?@"Cursor lock is on.":@"Accessibility enables cursor lock and player buttons.";
 }
 static IONotificationPortRef port;
 static io_iterator_t added,removed;
@@ -413,7 +492,18 @@ static void observe(void){
 
  [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
 }
+-(void)applicationWillTerminate:(NSNotification*)n{for(Channel *c in channels.allValues)[c disconnect];}
 -(void)applicationDidFinishLaunching:(NSNotification*)n{
+ initMixer();
+ [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *t){
+  if(owner)return;
+  for(NSString *key in channels.allKeys){
+   Channel *c=channels[key];
+   if(!c.healthy||![NSRunningApplication runningApplicationsWithBundleIdentifier:key].count){
+    [c disconnect];[channels removeObjectForKey:key];
+   }
+  }
+ }];
  hud=[[NSPanel alloc]initWithContentRect:NSMakeRect(0,0,228,66) styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
  hud.level=NSStatusWindowLevel;hud.opaque=NO;hud.backgroundColor=NSColor.clearColor;
  hud.ignoresMouseEvents=YES;hud.hidesOnDeactivate=NO;
@@ -421,12 +511,13 @@ static void observe(void){
  hud.animationBehavior=NSWindowAnimationBehaviorNone;
  meter=[[Meter alloc]initWithFrame:NSMakeRect(0,0,228,66)];
  hud.contentView=meter;
- setup=[[NSWindow alloc]initWithContentRect:NSMakeRect(0,0,420,360) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+ hud.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+ setup=[[NSWindow alloc]initWithContentRect:NSMakeRect(0,0,420,404) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
  setup.title=@"Glide";setup.releasedWhenClosed=NO;[setup center];
- summary=[NSTextField labelWithString:@""];summary.frame=NSMakeRect(22,313,380,24);
+ summary=[NSTextField labelWithString:@""];summary.frame=NSMakeRect(22,357,380,24);
  summary.font=[NSFont systemFontOfSize:14 weight:NSFontWeightSemibold];[setup.contentView addSubview:summary];
- NSTextField *help=[NSTextField wrappingLabelWithString:@"Hold left ⌘ and use one finger.\n\nSlide left edge         Brightness\nSlide right edge      Volume\nTap top left               Previous track\nTap top right             Next track\nTap top centre         Play / pause\nSlide top centre      Seek in Spotify or Music"];
- help.frame=NSMakeRect(22,125,380,176);help.font=[NSFont systemFontOfSize:15];[setup.contentView addSubview:help];
+ NSTextField *help=[NSTextField wrappingLabelWithString:@"Hold left ⌘ and use one finger.\n\nSlide left edge         Brightness\nSlide right edge      Adjust selected volume\nTap right edge        Switch audio source\nHold right edge      Return to Mac volume\nTap top left               Previous track\nTap top right             Next track\nTap top centre         Play / pause selected source\nSlide top centre      Seek in Spotify or Music"];
+ help.frame=NSMakeRect(22,125,380,220);help.font=[NSFont systemFontOfSize:15];[setup.contentView addSubview:help];
  note=[NSTextField labelWithString:@""];note.frame=NSMakeRect(22,63,380,22);note.textColor=NSColor.secondaryLabelColor;[setup.contentView addSubview:note];
  permissionButton=[NSButton buttonWithTitle:@"Cursor lock (optional)…" target:self action:@selector(allow)];
  permissionButton.frame=NSMakeRect(15,20,190,32);[setup.contentView addSubview:permissionButton];
